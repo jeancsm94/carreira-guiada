@@ -166,6 +166,9 @@ class Profile:
 
     @contextmanager
     def _db(self, write=False):
+        if not hasattr(os, 'O_DIRECTORY'):
+            with self._db_windows(write) as db: yield db
+            return
         # Traverse using directory descriptors: every ancestor rejects symlinks.
         fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
         db = None
@@ -214,6 +217,47 @@ class Profile:
             if db is not None: db.close()
             if dbfd is not None: os.close(dbfd)
             os.close(fd)
+
+    @contextmanager
+    def _db_windows(self, write):
+        # Windows has no dir_fd/O_DIRECTORY: reject links and junctions on each
+        # ancestor by path instead. POSIX mode bits carry no meaning there, so
+        # privacy relies on the user profile ACL rather than 0700/0600 checks.
+        # Reparse points cover symlinks and junctions; Path.is_junction needs 3.12.
+        def is_link(p): return bool(os.lstat(p).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        db = None
+        try:
+            jobdir = self.root / '.job'
+            current = Path(self.root.anchor)
+            for part in self.root.parts[1:]:
+                current = current / part
+                if is_link(current):
+                    raise ValueError('Caminho do projeto contém link: ' + str(current))
+            if write: jobdir.mkdir(exist_ok=True)
+            if not jobdir.exists():
+                yield None
+                return
+            if is_link(jobdir) or not jobdir.is_dir():
+                raise ValueError('Diretório .job não pode ser link.')
+            path = jobdir / 'control.sqlite3'
+            for suffix in ('', '-journal', '-wal', '-shm'):
+                try: info = os.stat(str(path) + suffix, follow_symlinks=False)
+                except FileNotFoundError: continue
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError('Arquivo de estado inseguro: use arquivo regular privado, sem links.')
+            if not write and not path.exists():
+                yield None
+                return
+            db = sqlite3.connect(path.as_uri() + ('?mode=rwc' if write else '?mode=ro'), uri=True, timeout=10)
+            if write:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('CREATE TABLE IF NOT EXISTS job_profile (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, approved_version INTEGER, sections TEXT NOT NULL)')
+            yield db
+            if write: db.commit()
+        except OSError as exc:
+            raise ValueError('Não foi possível acessar estado privado sem seguir links: ' + str(exc)) from exc
+        finally:
+            if db is not None: db.close()
 
     @staticmethod
     def _read(db):
